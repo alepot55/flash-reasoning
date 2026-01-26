@@ -125,49 +125,11 @@ output = tree_attention(q, allocator, [b.branch_id for b in branches])
 
 ## Architecture
 
-```mermaid
-graph TB
-    subgraph API["Public API"]
-        TA["tree_attention()"]
-    end
-    
-    subgraph Ops["ops/attention.py"]
-        W["PyTorch Wrapper"]
-    end
-    
-    subgraph Kernels["kernels/tree_attention.py"]
-        K1["tree_decode_kernel"]
-        K2["tree_decode_kernel_fused_gqa"]
-    end
-    
-    subgraph Core["core/memory.py"]
-        A["PhysicalKVAllocator"]
-        BT["Block Tables"]
-        RC["Reference Counting"]
-    end
-    
-    TA --> W --> K2
-    W --> A
-    A --> BT
-    A --> RC
-    K2 -.->|"Loads K/V"| BT
 ```
-
-### Memory Layout
-
-```mermaid
-block-beta
-    columns 4
-    
-    block:cache["KV Cache Tensor"]
-        columns 4
-        B["Block"] S["Seq"] H["Heads"] D["Dim"]
-    end
-    
-    block:table["Block Table"]
-        columns 2
-        L["Logical"] P["Physical"]
-    end
+src/flash_reasoning/
+├── core/memory.py          # PhysicalKVAllocator (block alloc + refcount)
+├── kernels/tree_attention.py   # Triton kernels (fused GQA + online softmax)
+└── ops/attention.py        # tree_attention() wrapper
 ```
 
 ---
@@ -194,7 +156,7 @@ uv run pytest tests/ -v
 ```bibtex
 @software{flash_reasoning_2025,
   title = {Flash-Reasoning: Tree-Aware KV-Cache Attention},
-  author = {Potente, Alessandro},
+  author = {Potenza, Alessandro},
   year = {2025},
   url = {https://github.com/alepot55/flash-reasoning}
 }

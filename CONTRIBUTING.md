@@ -6,7 +6,7 @@ Thank you for your interest in contributing to Flash-Reasoning.
 
 ```bash
 # Clone the repository
-git clone https://github.com/flash-reasoning/flash-reasoning.git
+git clone https://github.com/alepot55/flash-reasoning.git
 cd flash-reasoning
 
 # Install with development dependencies

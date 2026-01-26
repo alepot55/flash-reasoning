@@ -4,6 +4,20 @@ version = "0.1.0"
 description = "Tree-Aware KV-Cache Attention for System-2 Reasoning LLMs"
 readme = "README.md"
 requires-python = ">=3.10"
+license = "MIT"
+authors = [
+    { name = "Alessandro Potente", email = "alepot55@users.noreply.github.com" }
+]
+keywords = ["attention", "triton", "kv-cache", "llm", "reasoning", "tree-of-thought"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = [
     "torch>=2.4.0",
     "triton>=3.0.0",
@@ -13,9 +27,15 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+    "matplotlib>=3.10.8",
     "pytest>=8.0.0",
     "pytest-benchmark>=4.0.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/alepot55/flash-reasoning"
+Repository = "https://github.com/alepot55/flash-reasoning"
+Issues = "https://github.com/alepot55/flash-reasoning/issues"
 
 [build-system]
 requires = ["hatchling"]

@@ -6,7 +6,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 authors = [
-    { name = "Alessandro Potente", email = "alepot55@users.noreply.github.com" }
+    { name = "Alessandro Potenza", email = "alepot55@users.noreply.github.com" }
 ]
 keywords = ["attention", "triton", "kv-cache", "llm", "reasoning", "tree-of-thought"]
 classifiers = [

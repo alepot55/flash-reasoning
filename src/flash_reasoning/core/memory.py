@@ -144,6 +144,8 @@ class PhysicalKVAllocator:
 
         # Branch tracking: Maps branch_id -> list of block indices.
         self._branch_blocks: dict[int, list[int]] = {}
+        # Tokens in each branch, which can end inside its last block.
+        self._branch_lens: dict[int, int] = {}
         self._next_branch_id: int = 0
 
     @property
@@ -176,7 +178,7 @@ class PhysicalKVAllocator:
         return self.num_blocks - len(self._free_list)
 
     def alloc(self, num_requested: int) -> BlockAllocationResult:
-        """Allocate contiguous block indices from the pool.
+        """Allocate block indices from the pool.
 
         Args:
             num_requested: Number of blocks to allocate.
@@ -261,26 +263,13 @@ class PhysicalKVAllocator:
             ValueError: If parent_branch_id is invalid or fork_position is out of range.
             RuntimeError: If insufficient blocks are available.
         """
+        if num_tokens < 0:
+            raise ValueError(f"num_tokens must not be negative, got {num_tokens}")
         num_blocks_needed = (num_tokens + self.block_size - 1) // self.block_size
 
         if parent_branch_id is None:
             # Root allocation: no prefix sharing
-            result = self.alloc(num_blocks_needed)
-            if not result.success:
-                raise RuntimeError(
-                    f"Insufficient blocks: requested {num_blocks_needed}, "
-                    f"available {result.available_blocks}"
-                )
-
-            branch_id = self._next_branch_id
-            self._next_branch_id += 1
-            self._branch_blocks[branch_id] = result.block_indices.cpu().tolist()
-
-            return TreePath(
-                block_indices=result.block_indices,
-                seq_len=num_tokens,
-                branch_id=branch_id,
-            )
+            return self._add_branch(self._take_blocks(num_blocks_needed), num_tokens)
 
         # Forking from parent: share prefix blocks
         if parent_branch_id not in self._branch_blocks:
@@ -289,50 +278,53 @@ class PhysicalKVAllocator:
             raise ValueError("fork_position required when forking from parent")
 
         parent_blocks = self._branch_blocks[parent_branch_id]
-        parent_token_count = len(parent_blocks) * self.block_size
+        parent_len = self._branch_lens[parent_branch_id]
 
-        if fork_position < 0 or fork_position > parent_token_count:
+        if fork_position < 0 or fork_position > parent_len:
             raise ValueError(
-                f"fork_position {fork_position} out of range [0, {parent_token_count}]"
+                f"fork_position {fork_position} out of range [0, {parent_len}]"
             )
 
-        # Calculate how many parent blocks to share
-        num_shared_blocks = (fork_position + self.block_size - 1) // self.block_size
-        num_shared_blocks = min(num_shared_blocks, len(parent_blocks))
-
-        # Calculate how many new blocks we need
-        num_new_blocks = num_blocks_needed - num_shared_blocks
-        if num_new_blocks < 0:
-            num_new_blocks = 0
-            num_shared_blocks = num_blocks_needed
-
-        # Allocate new blocks
-        if num_new_blocks > 0:
-            result = self.alloc(num_new_blocks)
-            if not result.success:
-                raise RuntimeError(
-                    f"Insufficient blocks: requested {num_new_blocks}, "
-                    f"available {result.available_blocks}"
-                )
-            new_block_list = result.block_indices.cpu().tolist()
-        else:
-            new_block_list = []
+        # Only full blocks are shared. The tokens of a block that the fork cuts in
+        # two are copied, so that no branch writes over another.
+        inherited = min(fork_position, num_tokens)
+        num_shared_blocks = inherited // self.block_size
+        new_blocks = self._take_blocks(num_blocks_needed - num_shared_blocks)
+        cut = inherited % self.block_size
+        if cut:
+            source = parent_blocks[num_shared_blocks]
+            self._kv_cache[new_blocks[0], :, :cut] = self._kv_cache[source, :, :cut]
 
         # Increment ref counts on shared blocks
         shared_blocks = parent_blocks[:num_shared_blocks]
         for block_idx in shared_blocks:
             self._ref_counts[block_idx] += 1
 
-        # Construct the full path
-        all_blocks = shared_blocks + new_block_list
+        return self._add_branch(shared_blocks + new_blocks, num_tokens)
 
+    def _take_blocks(self, count: int) -> list[int]:
+        """Take `count` free blocks, or raise and take none."""
+        if count > self.num_free_blocks:
+            raise RuntimeError(
+                f"Insufficient blocks: requested {count}, "
+                f"available {self.num_free_blocks}"
+            )
+        return self.alloc(count).block_indices.tolist()
+
+    def _add_branch(self, blocks: list[int], num_tokens: int) -> TreePath:
+        """Register a branch over `blocks`."""
         branch_id = self._next_branch_id
         self._next_branch_id += 1
-        self._branch_blocks[branch_id] = all_blocks
+        self._branch_blocks[branch_id] = blocks
+        self._branch_lens[branch_id] = num_tokens
+        return self._path(branch_id)
 
+    def _path(self, branch_id: int) -> TreePath:
         return TreePath(
-            block_indices=torch.tensor(all_blocks, dtype=torch.int32, device=self.device),
-            seq_len=num_tokens,
+            block_indices=torch.tensor(
+                self._branch_blocks[branch_id], dtype=torch.int32, device=self.device
+            ),
+            seq_len=self._branch_lens[branch_id],
             branch_id=branch_id,
         )
 
@@ -353,32 +345,18 @@ class PhysicalKVAllocator:
         if branch_id not in self._branch_blocks:
             raise ValueError(f"Invalid branch_id: {branch_id}")
 
-        current_blocks = self._branch_blocks[branch_id]
-        current_capacity = len(current_blocks) * self.block_size
+        if additional_tokens < 0:
+            raise ValueError(
+                f"additional_tokens must not be negative, got {additional_tokens}"
+            )
 
-        # Calculate how many tokens we can still fit in the last block
-        # For simplicity, we assume the branch is at full capacity
-        new_total_blocks = (
-            current_capacity + additional_tokens + self.block_size - 1
-        ) // self.block_size
-        new_blocks_needed = new_total_blocks - len(current_blocks)
-
-        if new_blocks_needed > 0:
-            result = self.alloc(new_blocks_needed)
-            if not result.success:
-                raise RuntimeError(
-                    f"Insufficient blocks: requested {new_blocks_needed}, "
-                    f"available {result.available_blocks}"
-                )
-            current_blocks.extend(result.block_indices.cpu().tolist())
-
-        return TreePath(
-            block_indices=torch.tensor(
-                current_blocks, dtype=torch.int32, device=self.device
-            ),
-            seq_len=current_capacity + additional_tokens,
-            branch_id=branch_id,
-        )
+        # The new tokens fill the last block first. It is never shared unless full.
+        blocks = self._branch_blocks[branch_id]
+        new_len = self._branch_lens[branch_id] + additional_tokens
+        blocks_needed = (new_len + self.block_size - 1) // self.block_size
+        blocks.extend(self._take_blocks(blocks_needed - len(blocks)))
+        self._branch_lens[branch_id] = new_len
+        return self._path(branch_id)
 
     def release_branch(self, branch_id: int) -> None:
         """Release a branch, decrementing ref counts on its blocks.
@@ -393,6 +371,7 @@ class PhysicalKVAllocator:
             return
 
         blocks = self._branch_blocks.pop(branch_id)
+        del self._branch_lens[branch_id]
         for block_idx in blocks:
             self._ref_counts[block_idx] -= 1
             if self._ref_counts[block_idx] == 0:
@@ -460,16 +439,9 @@ class PhysicalKVAllocator:
         """Get sequence lengths for the given branches.
 
         Returns:
-            Tensor of shape [num_branches] with token counts.
+            Tensor of shape [num_branches] with token counts, 0 for an unknown branch.
         """
-        # Note: This returns the capacity, not actual tokens stored.
-        # In practice, you'd track actual seq_len separately.
-        seq_lens = []
-        for bid in branch_ids:
-            if bid in self._branch_blocks:
-                seq_lens.append(len(self._branch_blocks[bid]) * self.block_size)
-            else:
-                seq_lens.append(0)
+        seq_lens = [self._branch_lens.get(bid, 0) for bid in branch_ids]
         return torch.tensor(seq_lens, dtype=torch.int32, device=self.device)
 
     def write_kv(
@@ -507,29 +479,30 @@ class PhysicalKVAllocator:
             f"Values shape mismatch: expected {keys.shape}, got {values.shape}"
         )
 
-        # Convert positions to block indices and offsets
-        positions = token_positions.cpu().tolist()
-        max_pos = len(blocks) * self.block_size
+        if num_tokens == 0:
+            return
 
-        for i, pos in enumerate(positions):
-            if pos < 0 or pos >= max_pos:
-                raise ValueError(
-                    f"Position {pos} out of range [0, {max_pos}) for branch {branch_id}"
-                )
+        positions = token_positions.to(self.device, torch.long)
+        seq_len = self._branch_lens[branch_id]
+        first, last = int(positions.min()), int(positions.max())
+        if first < 0 or last >= seq_len:
+            raise ValueError(
+                f"Positions from {first} to {last} out of range [0, {seq_len}) "
+                f"for branch {branch_id}"
+            )
 
-            block_idx_in_path = pos // self.block_size
-            offset_in_block = pos % self.block_size
-            physical_block = blocks[block_idx_in_path]
-
-            # Write K and V
-            self._kv_cache[physical_block, 0, offset_in_block] = keys[i]
-            self._kv_cache[physical_block, 1, offset_in_block] = values[i]
+        block_table = torch.tensor(blocks, dtype=torch.long, device=self.device)
+        physical = block_table[positions // self.block_size]
+        offset = positions % self.block_size
+        self._kv_cache[physical, 0, offset] = keys.to(self.device, self.dtype)
+        self._kv_cache[physical, 1, offset] = values.to(self.device, self.dtype)
 
     def reset(self) -> None:
         """Reset the allocator to initial state, freeing all blocks."""
         self._free_list = list(range(self.num_blocks - 1, -1, -1))
         self._ref_counts.zero_()
         self._branch_blocks.clear()
+        self._branch_lens.clear()
         self._next_branch_id = 0
         # Optionally zero the cache (for debugging)
         # self._kv_cache.zero_()

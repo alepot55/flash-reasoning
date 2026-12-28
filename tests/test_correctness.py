@@ -17,7 +17,6 @@ Tolerance:
 
 from __future__ import annotations
 
-import math
 
 import pytest
 import torch
@@ -403,8 +402,7 @@ class TestPhysicalKVAllocator:
 
     @pytest.fixture(autouse=True)
     def setup(self) -> None:
-        _check_cuda_available()
-        self.device = torch.device("cuda")
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     def test_basic_alloc_free(self) -> None:
         """Test basic allocation and deallocation."""

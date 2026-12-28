@@ -11,7 +11,7 @@ from typing import Optional
 
 import torch
 
-from flash_reasoning.core.memory import PhysicalKVAllocator, TreePath
+from flash_reasoning.core.memory import PhysicalKVAllocator
 from flash_reasoning.kernels.tree_attention import tree_decode_attention
 
 
@@ -34,7 +34,7 @@ def tree_attention(
         allocator: The PhysicalKVAllocator managing the KV cache.
         branch_ids: List of branch IDs to compute attention for.
                     Each branch represents a path in the reasoning tree.
-        seq_lens: Optional sequence lengths. If None, uses full block capacity.
+        seq_lens: Optional sequence lengths. If None, uses the length of each branch.
         scale: Attention scale. If None, uses 1/sqrt(head_dim).
 
     Returns:
@@ -56,6 +56,10 @@ def tree_attention(
     assert q.shape[0] == batch, (
         f"Query batch size ({q.shape[0]}) != len(branch_ids) ({batch})"
     )
+
+    for branch_id in branch_ids:
+        if branch_id not in allocator._branch_blocks:
+            raise ValueError(f"Invalid branch_id: {branch_id}")
 
     # Get block table
     block_table = allocator.get_block_table(branch_ids)

@@ -75,7 +75,7 @@ print(out.shape)  # torch.Size([256, 32, 128])
 
 ## How it works
 
-- **A branch is a list of blocks** of 16 tokens. A fork starts its list with the blocks of its parent, and gets new ones for its own tokens.
+- **A branch is a list of blocks** of 16 tokens. A fork starts its list with the full blocks of its parent, and gets new ones for its own tokens. If it leaves its parent inside a block, the tokens of that block are copied.
 - **Each block counts the branches that use it.** `release_branch` takes one off, and at zero the block is free again.
 - **The kernel follows the list of each branch.** Attention compares the query of the new token with every key, in several heads side by side. In the example 32 query heads share 8 heads of keys and values ([GQA](https://arxiv.org/abs/2305.13245)), so each block is loaded once for four of them.
 - **The softmax is updated block by block**, as in [FlashAttention](https://arxiv.org/abs/2205.14135). It turns the comparisons into weights for the values.
@@ -101,9 +101,7 @@ uv run python benchmarks/benchmark_throughput.py
 - **The times below 256 branches are less certain.** The bandwidths in the same file agree with them only at 256. Its memory sizes for the shared copy are also wrong below that, and are not used here.
 - **It was not compared with the engines that serve models.** [vLLM](https://arxiv.org/abs/2309.06180) and [SGLang](https://arxiv.org/abs/2312.07104) share prompts too.
 - **It is one attention step**, with no model and no server around it. Your code says where each branch leaves its parent: equal prompts are not found for you.
-- **Fork at a multiple of `block_size`.** A fork inside a block shares that block, and the branches write over each other.
-- **Pass `seq_lens` if a length is not a multiple of `block_size`.** Without it the empty end of the last block counts as tokens, and the result is wrong.
-- **`write_kv` copies one token at a time**, in a Python loop.
+- **Nothing here runs the kernel on a GPU at each change.** The automatic tests compile it and check the allocator. The comparison with PyTorch needs an NVIDIA GPU, and is run by hand.
 
 ## Reference
 
@@ -114,16 +112,16 @@ uv run python benchmarks/benchmark_throughput.py
 `PhysicalKVAllocator(num_blocks, block_size, num_kv_heads, head_dim, dtype=torch.float16, device="cuda")` reserves all its memory at once. `block_size` and `head_dim` are powers of two.
 
 - `alloc_branch` takes `num_tokens`, the shared ones included, and for a fork `parent_branch_id` and `fork_position`. It returns a path with `branch_id`, `block_indices` and `seq_len`.
-- `extend_branch` takes `branch_id` and `additional_tokens`. It adds the room after the last block, even if that block is not full.
+- `extend_branch` takes `branch_id` and `additional_tokens`. The new tokens fill the last block first.
 - `release_branch` drops a branch, and frees the blocks that no other uses.
-- `write_kv` takes `branch_id`, `token_positions`, and `keys` and `values` of shape `[tokens, num_kv_heads, head_dim]`. A write to the prompt changes it for every branch.
+- `write_kv` takes `branch_id`, `token_positions`, and `keys` and `values` of shape `[tokens, num_kv_heads, head_dim]`. A write to a full block of the prompt changes it for every branch that shares it.
 - `get_block_table` returns the blocks of each branch, one row each, filled up with `-1`.
 - `memory_stats` returns the blocks, branches and bytes in use.
 - `reset` frees everything.
 
-With too few free blocks `alloc_branch` and `extend_branch` raise `RuntimeError`. The blocks they had already taken come back only with `reset()`.
+With too few free blocks `alloc_branch` and `extend_branch` raise `RuntimeError`. They take no block in that case.
 
-`tree_attention(q, allocator, branch_ids, seq_lens=None, scale=None)` takes queries of shape `[branches, query_heads, head_dim]` and returns the same shape. `scale` is `1 / sqrt(head_dim)` if left out. A branch that does not exist gives zeros and no error.
+`tree_attention(q, allocator, branch_ids, seq_lens=None, scale=None)` takes queries of shape `[branches, query_heads, head_dim]` and returns the same shape. `seq_lens` is the length of each branch and `scale` is `1 / sqrt(head_dim)` if left out. A branch that does not exist raises `ValueError`.
 
 The number of query heads for each head of keys and values must be a power of two. From two up, `block_size` must be at least 16 with Triton 3.5, and at least 8 with 3.8 and 3.9. `tree_decode_attention` in `flash_reasoning.kernels.tree_attention` takes the tensors directly, and with `use_fused_gqa=False` it runs one program for each query head.
 
@@ -173,7 +171,7 @@ Only the latency is measured. `L2 Hit` and `Eff. BW` are calculated from the siz
 uv run pytest tests/ -v
 ```
 
-There are 9 tests. Four compare the kernel with PyTorch's `scaled_dot_product_attention` in float16, within 0.01 plus 1 percent, and five check the allocator. Without an NVIDIA GPU all 9 are skipped.
+There are 19 tests. Thirteen check the allocator and two compile both kernels, without a GPU. Four compare the kernel with PyTorch's `scaled_dot_product_attention` in float16, within 0.01 plus 1 percent, and are skipped without an NVIDIA GPU.
 
 [draw.py](.github/readme/draw.py) draws both figures. See [CONTRIBUTING.md](CONTRIBUTING.md) for changes to the code.
 

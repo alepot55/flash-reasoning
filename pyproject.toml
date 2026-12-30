@@ -1,6 +1,6 @@
 [project]
 name = "flash-reasoning"
-version = "0.1.0"
+version = "0.2.0"
 description = "Tree-Aware KV-Cache Attention for System-2 Reasoning LLMs"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -19,6 +19,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
+    "numpy>=1.24.0",
     "torch>=2.4.0",
     "triton>=3.5.0",
 ]
@@ -26,7 +27,6 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "matplotlib>=3.10",
-    "numpy>=1.24.0",
     "pytest>=8.0.0",
 ]
 

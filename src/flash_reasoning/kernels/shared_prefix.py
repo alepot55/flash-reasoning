@@ -1,0 +1,342 @@
+"""Attention that reads a shared run of blocks once for many branches.
+
+Two kernels follow a `TreePlan`.
+
+`shared_run_kernel` multiplies the queries of many branches by one run of blocks,
+as one matrix product. It leaves, for each branch and query head, the softmax over
+that run alone (`state`) and the log of the sum of its weights (`log_weight`).
+
+`leaf_kernel` finishes each branch. A partial result is worth one token whose value
+is `state` and whose score is `log_weight`, so it takes those first, then the blocks
+that only this branch reads.
+"""
+
+from __future__ import annotations
+
+import math
+
+import torch
+import triton
+import triton.language as tl
+
+from flash_reasoning.core.plan import TreePlan, query_tiles
+
+
+@triton.jit
+def shared_run_kernel(
+    Q,
+    K,
+    V,
+    State,
+    LogWeight,
+    block_table,
+    jobs,
+    order,
+    first_job,
+    scale,
+    stride_qb,
+    stride_qh,
+    stride_kb,
+    stride_ks,
+    stride_kh,
+    stride_sb,
+    stride_ss,
+    stride_wb,
+    stride_ws,
+    stride_t,
+    BLOCK_SIZE: tl.constexpr,
+    BLOCKS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    GROUP: tl.constexpr,
+    BRANCHES: tl.constexpr,
+):
+    """One program for each job and key-value head."""
+    TOKENS: tl.constexpr = BLOCKS * BLOCK_SIZE
+    ROWS: tl.constexpr = BRANCHES * GROUP
+    kv_head = tl.program_id(1)
+    job = jobs + (tl.program_id(0) + first_job) * 6
+    row = tl.load(job)
+    first = tl.load(job + 1)
+    count = tl.load(job + 2)
+    member = tl.load(job + 3)
+    members = tl.load(job + 4)
+    slot = tl.load(job + 5)
+
+    offs_d = tl.arange(0, HEAD_DIM)
+    offs_m = tl.arange(0, BRANCHES)
+    heads = kv_head * GROUP + tl.arange(0, GROUP)
+    branch = tl.load(order + member + offs_m, mask=offs_m < members, other=0).to(tl.int64)
+    present = tl.reshape(
+        tl.broadcast_to((offs_m < members)[:, None], [BRANCHES, GROUP]), [ROWS]
+    )
+    offs_q = tl.reshape(branch[:, None] * stride_qb + heads[None, :] * stride_qh, [ROWS])
+    q = tl.load(Q + offs_q[:, None] + offs_d[None, :], mask=present[:, None], other=0.0)
+
+    top = tl.full([ROWS], float("-inf"), dtype=tl.float32)
+    total = tl.zeros([ROWS], dtype=tl.float32)
+    acc = tl.zeros([ROWS, HEAD_DIM], dtype=tl.float32)
+
+    offs_b = tl.arange(0, BLOCKS)
+    offs_t = tl.arange(0, BLOCK_SIZE)
+    for start in tl.range(0, count, BLOCKS):
+        inside = start + offs_b < count
+        # A pool of 4 GiB in 16 bits has 2^31 numbers: the offsets need 64 bits.
+        block = tl.load(
+            block_table + row * stride_t + first + start + offs_b, mask=inside, other=0
+        ).to(tl.int64)
+        offs_k = tl.reshape(
+            block[:, None] * stride_kb + offs_t[None, :] * stride_ks, [TOKENS]
+        ) + kv_head * stride_kh
+        valid = tl.reshape(
+            tl.broadcast_to(inside[:, None], [BLOCKS, BLOCK_SIZE]), [TOKENS]
+        )
+
+        k = tl.load(K + offs_k[None, :] + offs_d[:, None], mask=valid[None, :], other=0.0)
+        score = tl.dot(q, k, out_dtype=tl.float32) * scale
+        score = tl.where(valid[None, :], score, float("-inf"))
+
+        new_top = tl.maximum(top, tl.max(score, axis=1))
+        fade = tl.exp(top - new_top)
+        weight = tl.exp(score - new_top[:, None]).to(V.dtype.element_ty)
+        total = total * fade + tl.sum(weight.to(tl.float32), axis=1)
+        v = tl.load(V + offs_k[:, None] + offs_d[None, :], mask=valid[:, None], other=0.0)
+        acc = acc * fade[:, None]
+        acc += tl.dot(weight, v, out_dtype=tl.float32)
+        top = new_top
+
+    offs_s = tl.reshape(branch[:, None] * stride_sb + heads[None, :] * HEAD_DIM, [ROWS])
+    offs_w = tl.reshape(branch[:, None] * stride_wb + heads[None, :], [ROWS])
+    tl.store(
+        State + slot * stride_ss + offs_s[:, None] + offs_d[None, :],
+        acc / total[:, None],
+        mask=present[:, None],
+    )
+    tl.store(LogWeight + slot * stride_ws + offs_w, top + tl.log(total), mask=present)
+
+
+@triton.jit
+def leaf_kernel(
+    Q,
+    K,
+    V,
+    State,
+    LogWeight,
+    Out,
+    block_table,
+    seq_lens,
+    leaf_start,
+    num_states,
+    scale,
+    stride_qb,
+    stride_qh,
+    stride_kb,
+    stride_ks,
+    stride_kh,
+    stride_sb,
+    stride_ss,
+    stride_wb,
+    stride_ws,
+    stride_ob,
+    stride_oh,
+    stride_t,
+    BLOCK_SIZE: tl.constexpr,
+    BLOCKS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    GROUP: tl.constexpr,
+    HAS_STATES: tl.constexpr,
+):
+    """One program for each branch and key-value head."""
+    TOKENS: tl.constexpr = BLOCKS * BLOCK_SIZE
+    branch = tl.program_id(0).to(tl.int64)
+    kv_head = tl.program_id(1)
+    seq_len = tl.load(seq_lens + branch)
+    end = (seq_len + BLOCK_SIZE - 1) // BLOCK_SIZE
+
+    offs_d = tl.arange(0, HEAD_DIM)
+    heads = kv_head * GROUP + tl.arange(0, GROUP)
+    q = tl.load(
+        Q + branch * stride_qb + heads[:, None] * stride_qh + offs_d[None, :]
+    )
+
+    top = tl.full([GROUP], float("-inf"), dtype=tl.float32)
+    total = tl.zeros([GROUP], dtype=tl.float32)
+    acc = tl.zeros([GROUP, HEAD_DIM], dtype=tl.float32)
+
+    if HAS_STATES:
+        for slot in tl.range(0, tl.load(num_states + branch)):
+            score = tl.load(LogWeight + branch * stride_wb + slot * stride_ws + heads)
+            state = tl.load(
+                State + branch * stride_sb + slot * stride_ss
+                + heads[:, None] * HEAD_DIM + offs_d[None, :]
+            )  # fmt: skip
+            new_top = tl.maximum(top, score)
+            fade = tl.exp(top - new_top)
+            weight = tl.exp(score - new_top)
+            total = total * fade + weight
+            acc = acc * fade[:, None] + state * weight[:, None]
+            top = new_top
+
+    offs_b = tl.arange(0, BLOCKS)
+    offs_t = tl.arange(0, BLOCK_SIZE)
+    for start in tl.range(tl.load(leaf_start + branch), end, BLOCKS):
+        block = tl.load(
+            block_table + branch * stride_t + start + offs_b, mask=start + offs_b < end, other=0
+        ).to(tl.int64)
+        offs_k = tl.reshape(
+            block[:, None] * stride_kb + offs_t[None, :] * stride_ks, [TOKENS]
+        ) + kv_head * stride_kh
+        valid = start * BLOCK_SIZE + tl.arange(0, TOKENS) < seq_len
+
+        k = tl.load(K + offs_k[None, :] + offs_d[:, None], mask=valid[None, :], other=0.0)
+        score = tl.dot(q, k, out_dtype=tl.float32) * scale
+        score = tl.where(valid[None, :], score, float("-inf"))
+
+        new_top = tl.maximum(top, tl.max(score, axis=1))
+        fade = tl.exp(top - new_top)
+        weight = tl.exp(score - new_top[:, None]).to(V.dtype.element_ty)
+        total = total * fade + tl.sum(weight.to(tl.float32), axis=1)
+        v = tl.load(V + offs_k[:, None] + offs_d[None, :], mask=valid[:, None], other=0.0)
+        acc = acc * fade[:, None]
+        acc += tl.dot(weight, v, out_dtype=tl.float32)
+        top = new_top
+
+    # A branch without tokens gives zeros.
+    out = tl.where(total[:, None] > 0, acc / total[:, None], 0.0)
+    tl.store(
+        Out + branch * stride_ob + heads[:, None] * stride_oh + offs_d[None, :],
+        out.to(Out.dtype.element_ty),
+    )
+
+
+def shared_prefix_attention(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    plan: TreePlan,
+    scale: float | None = None,
+) -> torch.Tensor:
+    """Attention for one new token in each branch, following `plan`.
+
+    On the GPU it runs the two kernels. Tensors on the CPU follow the same plan
+    with PyTorch, slowly: that is for tests, and for trying it out.
+
+    Args:
+        q: [batch, num_q_heads, head_dim].
+        k_cache, v_cache: [num_blocks, block_size, num_kv_heads, head_dim], with the
+            same strides. The last dimension is contiguous.
+        block_table: [batch, max_blocks].
+        seq_lens: [batch]. No branch is shorter than when the plan was made.
+        plan: From `plan_tree`, on the same device.
+        scale: 1 / sqrt(head_dim) if left out.
+
+    Returns:
+        [batch, num_q_heads, head_dim].
+    """
+    batch, num_q_heads, head_dim = q.shape
+    _, block_size, num_kv_heads, cache_dim = k_cache.shape
+    if cache_dim != head_dim:
+        raise ValueError(f"The queries have {head_dim} numbers a head, the cache {cache_dim}")
+    if v_cache.shape != k_cache.shape or v_cache.stride() != k_cache.stride():
+        raise ValueError("Keys and values must have the same shape and strides")
+    if not q.dtype == k_cache.dtype == v_cache.dtype:
+        raise ValueError(f"Mixed dtypes: {q.dtype}, {k_cache.dtype}, {v_cache.dtype}")
+    if plan.num_heads != (num_q_heads, num_kv_heads) or plan.block_size != block_size:
+        raise ValueError("The plan was made for other heads or another block size")
+    if not batch == plan.order.shape[0] == block_table.shape[0] == seq_lens.shape[0]:
+        raise ValueError("The queries, the table, the lengths and the plan differ in branches")
+    if scale is None:
+        scale = 1.0 / math.sqrt(head_dim)
+    if batch == 0:
+        return torch.empty_like(q)
+    if q.device.type == "cpu":
+        return _follow_on_cpu(q, k_cache, v_cache, block_table, seq_lens, plan, scale)
+
+    q = q.contiguous()
+    if k_cache.stride(3) != 1:
+        raise ValueError("The last dimension of the cache must be contiguous")
+    tiling = plan.tiling
+    group = num_q_heads // num_kv_heads
+    out = torch.empty_like(q)
+    slots = max(plan.max_states, 1)
+    # Slots outermost: the partial results of one run are next to each other.
+    state = torch.empty(
+        (slots, batch, num_q_heads, head_dim), dtype=torch.float32, device=q.device
+    )
+    log_weight = torch.empty((slots, batch, num_q_heads), dtype=torch.float32, device=q.device)
+
+    num_jobs = plan.jobs.shape[0]
+    wide, narrow = query_tiles(group, tiling)
+    for first, jobs, branches in (
+        (0, plan.num_wide, wide),
+        (plan.num_wide, num_jobs - plan.num_wide, narrow),
+    ):
+        if jobs:
+            shared_run_kernel[(jobs, num_kv_heads)](
+                q, k_cache, v_cache, state, log_weight,
+                block_table, plan.jobs, plan.order, first, scale,
+                q.stride(0), q.stride(1),
+                k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
+                state.stride(1), state.stride(0),
+                log_weight.stride(1), log_weight.stride(0),
+                block_table.stride(0),
+                BLOCK_SIZE=block_size,
+                BLOCKS=max(1, tiling.tile_tokens // block_size),
+                HEAD_DIM=head_dim, GROUP=group, BRANCHES=branches,
+                num_warps=tiling.num_warps, num_stages=tiling.num_stages,
+            )  # fmt: skip
+    leaf_kernel[(batch, num_kv_heads)](
+        q, k_cache, v_cache, state, log_weight, out,
+        block_table, seq_lens, plan.leaf_start, plan.num_states, scale,
+        q.stride(0), q.stride(1),
+        k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
+        state.stride(1), state.stride(0),
+        log_weight.stride(1), log_weight.stride(0),
+        out.stride(0), out.stride(1),
+        block_table.stride(0),
+        BLOCK_SIZE=block_size,
+        BLOCKS=max(1, tiling.leaf_tokens // block_size),
+        HEAD_DIM=head_dim, GROUP=group, HAS_STATES=plan.max_states > 0,
+        num_warps=tiling.leaf_warps, num_stages=tiling.leaf_stages,
+    )  # fmt: skip
+    return out
+
+
+def _follow_on_cpu(q, k_cache, v_cache, block_table, seq_lens, plan, scale):
+    """The two kernels in PyTorch, one job at a time and then one branch at a time."""
+    batch, num_q_heads, head_dim = q.shape
+    num_kv_heads = k_cache.shape[2]
+    group = num_q_heads // num_kv_heads
+    state = torch.full((max(plan.max_states, 1), batch, num_q_heads, head_dim), float("nan"))
+    log_weight = torch.full(state.shape[:3], float("nan"))
+    order = plan.order.tolist()
+
+    def tokens(cache, row, first, last):
+        blocks = block_table[row, first:last].long()
+        flat = cache[blocks].flatten(0, 1).float()  # [tokens, kv heads, dim]
+        return flat.repeat_interleave(group, dim=1).transpose(0, 1)  # [heads, tokens, dim]
+
+    for row, first, count, member, members, slot in plan.jobs.tolist():
+        who = order[member : member + members]
+        k = tokens(k_cache, row, first, first + count)
+        v = tokens(v_cache, row, first, first + count)
+        score = q[who].float().transpose(0, 1) @ k.transpose(1, 2) * scale  # [heads, who, tokens]
+        state[slot, who] = (score.softmax(-1) @ v).transpose(0, 1)
+        log_weight[slot, who] = score.logsumexp(-1).transpose(0, 1)
+
+    out = torch.zeros_like(q)
+    for branch, (start, states, length) in enumerate(
+        zip(plan.leaf_start.tolist(), plan.num_states.tolist(), seq_lens.tolist())
+    ):
+        if length == 0:
+            continue
+        own = length - start * plan.block_size
+        end = -(-length // plan.block_size)
+        k = tokens(k_cache, branch, start, end)[:, :own]
+        v = tokens(v_cache, branch, start, end)[:, :own]
+        score = (k @ q[branch].float()[:, :, None]).squeeze(-1) * scale  # [heads, tokens]
+        score = torch.cat([log_weight[:states, branch].T, score], dim=1)
+        v = torch.cat([state[:states, branch].transpose(0, 1), v], dim=1)
+        out[branch] = (score.softmax(-1)[:, None] @ v).squeeze(1).to(q.dtype)
+    return out

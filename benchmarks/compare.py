@@ -19,6 +19,7 @@ Contenders:
     v1           the kernel of flash-reasoning 0.1, on the shared blocks
     copies       the same, with a copy of the prompt for each branch
     flashinfer   BatchDecodeWithPagedKVCacheWrapper, on the shared blocks
+    flashinfer_tc  the same, with its kernels for tensor cores
     cascade      MultiLevelCascadeAttentionWrapper of FlashInfer
     fasttree     FastTree (MLSys 2025), from a clone of github.com/PanZaifeng/FastTree-Artifact
 """
@@ -45,7 +46,7 @@ from flash_reasoning.kernels.shared_prefix import shared_prefix_attention
 from flash_reasoning.kernels.tree_attention import tree_decode_attention
 
 BLOCK = 16
-RIVALS = ("ours", "flat", "v1", "copies", "flashinfer", "cascade", "fasttree")
+RIVALS = ("ours", "flat", "v1", "copies", "flashinfer", "flashinfer_tc", "cascade", "fasttree")
 # Nodes at each level of the tree, and tokens in each node.
 TREES = {
     "1 x 2048 + 1 x 64": ((1, 1), (2048, 64)),
@@ -157,12 +158,12 @@ def copies(case: Case):
     return step, 0.0
 
 
-def flashinfer(case: Case):
+def flashinfer(case: Case, tensor_cores: bool = False):
     from flashinfer import BatchDecodeWithPagedKVCacheWrapper
 
     width = case.table.shape[1]
-    work = torch.empty(128 << 20, dtype=torch.uint8, device="cuda")
-    wrapper = BatchDecodeWithPagedKVCacheWrapper(work, "NHD")
+    work = torch.zeros(128 << 20, dtype=torch.uint8, device="cuda")
+    wrapper = BatchDecodeWithPagedKVCacheWrapper(work, "NHD", use_tensor_cores=tensor_cores)
     indptr = torch.arange(case.batch + 1, dtype=torch.int32) * width
     last = torch.full((case.batch,), BLOCK, dtype=torch.int32)
 
@@ -179,10 +180,14 @@ def flashinfer(case: Case):
     return lambda layer: wrapper.run(case.queries[layer], case.caches[layer].kv_cache), ms
 
 
+def flashinfer_tc(case: Case):
+    return flashinfer(case, tensor_cores=True)
+
+
 def cascade(case: Case):
     from flashinfer import MultiLevelCascadeAttentionWrapper
 
-    work = torch.empty(512 << 20, dtype=torch.uint8, device="cuda")
+    work = torch.zeros(512 << 20, dtype=torch.uint8, device="cuda")
     wrapper = MultiLevelCascadeAttentionWrapper(len(case.counts), work, "NHD")
     queries, pages, indices, last = [], [], [], []
     begin = 0

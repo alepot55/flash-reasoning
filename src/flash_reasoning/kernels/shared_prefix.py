@@ -64,12 +64,14 @@ def shared_run_kernel(
 
     offs_d = tl.arange(0, HEAD_DIM)
     offs_m = tl.arange(0, BRANCHES)
-    heads = kv_head * GROUP + tl.arange(0, GROUP)
     branch = tl.load(order + member + offs_m, mask=offs_m < members, other=0).to(tl.int64)
+    # One row for each branch and head. As below, products come after reshapes.
     present = tl.reshape(
         tl.broadcast_to((offs_m < members)[:, None], [BRANCHES, GROUP]), [ROWS]
     )
-    offs_q = tl.reshape(branch[:, None] * stride_qb + heads[None, :] * stride_qh, [ROWS])
+    branch = tl.reshape(tl.broadcast_to(branch[:, None], [BRANCHES, GROUP]), [ROWS])
+    heads = kv_head * GROUP + tl.arange(0, ROWS) % GROUP
+    offs_q = branch * stride_qb + heads * stride_qh
     q = tl.load(Q + offs_q[:, None] + offs_d[None, :], mask=present[:, None], other=0.0)
 
     top = tl.full([ROWS], float("-inf"), dtype=tl.float32)
@@ -77,16 +79,17 @@ def shared_run_kernel(
     acc = tl.zeros([ROWS, HEAD_DIM], dtype=tl.float32)
 
     offs_b = tl.arange(0, BLOCKS)
-    offs_t = tl.arange(0, BLOCK_SIZE)
+    offs_t = tl.arange(0, TOKENS) % BLOCK_SIZE
     for start in tl.range(0, count, BLOCKS):
         inside = start + offs_b < count
         # A pool of 4 GiB in 16 bits has 2^31 numbers: the offsets need 64 bits.
         block = tl.load(
             block_table + row * stride_t + first + start + offs_b, mask=inside, other=0
         ).to(tl.int64)
-        offs_k = tl.reshape(
-            block[:, None] * stride_kb + offs_t[None, :] * stride_ks, [TOKENS]
-        ) + kv_head * stride_kh
+        # The product comes after the reshape: Triton 3.5 forgets in a reshape that a number
+        # is a multiple of 16, and would load two bytes at a time.
+        block = tl.reshape(tl.broadcast_to(block[:, None], [BLOCKS, BLOCK_SIZE]), [TOKENS])
+        offs_k = block * stride_kb + offs_t * stride_ks + kv_head * stride_kh
         valid = tl.reshape(
             tl.broadcast_to(inside[:, None], [BLOCKS, BLOCK_SIZE]), [TOKENS]
         )
@@ -104,8 +107,8 @@ def shared_run_kernel(
         acc += tl.dot(weight, v, out_dtype=tl.float32)
         top = new_top
 
-    offs_s = tl.reshape(branch[:, None] * stride_sb + heads[None, :] * HEAD_DIM, [ROWS])
-    offs_w = tl.reshape(branch[:, None] * stride_wb + heads[None, :], [ROWS])
+    offs_s = branch * stride_sb + heads * HEAD_DIM
+    offs_w = branch * stride_wb + heads
     tl.store(
         State + slot * stride_ss + offs_s[:, None] + offs_d[None, :],
         acc / total[:, None],
@@ -177,14 +180,15 @@ def leaf_kernel(
             top = new_top
 
     offs_b = tl.arange(0, BLOCKS)
-    offs_t = tl.arange(0, BLOCK_SIZE)
+    offs_t = tl.arange(0, TOKENS) % BLOCK_SIZE
     for start in tl.range(tl.load(leaf_start + branch), end, BLOCKS):
         block = tl.load(
             block_table + branch * stride_t + start + offs_b, mask=start + offs_b < end, other=0
         ).to(tl.int64)
-        offs_k = tl.reshape(
-            block[:, None] * stride_kb + offs_t[None, :] * stride_ks, [TOKENS]
-        ) + kv_head * stride_kh
+        # The product comes after the reshape: Triton 3.5 forgets in a reshape that a number
+        # is a multiple of 16, and would load two bytes at a time.
+        block = tl.reshape(tl.broadcast_to(block[:, None], [BLOCKS, BLOCK_SIZE]), [TOKENS])
+        offs_k = block * stride_kb + offs_t * stride_ks + kv_head * stride_kh
         valid = start * BLOCK_SIZE + tl.arange(0, TOKENS) < seq_len
 
         k = tl.load(K + offs_k[None, :] + offs_d[:, None], mask=valid[None, :], other=0.0)

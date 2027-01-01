@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Many answers to one prompt from a Qwen3 model, with the prompt in memory once.
 
-    pip install huggingface_hub safetensors tokenizers
+    pip install huggingface_hub safetensors "tokenizers>=1.0"
     python examples/sample_many.py --model Qwen/Qwen3-0.6B --branches 256 --tokens 128
 
 The model is written out here, in one file, to show where the library goes: the
@@ -176,7 +176,7 @@ def load(name: str, dtype: torch.dtype, device: str):
         weights.pop("lm_head.weight", None)
     end = raw["eos_token_id"]
     stop = frozenset(end if isinstance(end, list) else [end])
-    return Qwen3(config, weights), Tokenizer.from_file(str(folder / "tokenizer.json")), stop
+    return Qwen3(config, weights), Tokenizer.from_file(str(folder / "tokenizer.json")).compile(), stop
 
 
 def main() -> None:
@@ -191,7 +191,7 @@ def main() -> None:
     text = f"<|im_start|>user\n{args.prompt}<|im_end|>\n<|im_start|>assistant\n"
     prompt = torch.tensor(tokenizer.encode(text).ids, device="cuda")
     answers, stats = generate(model, prompt, args.branches, args.tokens, args.temperature, stop)
-    print(tokenizer.decode(answers[0]))
+    print(tokenizer.decode_tokens(answers[0]))
     made = sum(map(len, answers))
     print(f"\n{args.branches} answers, {made} tokens in {stats['seconds']:.2f} s, "
           f"cache at most {stats['peak_cache_bytes'] / 2**20:.0f} MiB")

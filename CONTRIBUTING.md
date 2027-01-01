@@ -33,7 +33,7 @@ For numerical correctness, tests validate against PyTorch's `scaled_dot_product_
 When modifying kernels, run benchmarks to verify performance:
 
 ```bash
-uv run python benchmarks/benchmark_throughput.py --batch-sizes 64 128 256
+uv run python benchmarks/compare.py --rivals ours,flat,v1
 ```
 
 Report any performance regressions in your pull request.

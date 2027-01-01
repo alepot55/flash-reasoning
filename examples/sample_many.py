@@ -191,7 +191,7 @@ def main() -> None:
     text = f"<|im_start|>user\n{args.prompt}<|im_end|>\n<|im_start|>assistant\n"
     prompt = torch.tensor(tokenizer.encode(text).ids, device="cuda")
     answers, stats = generate(model, prompt, args.branches, args.tokens, args.temperature, stop)
-    print(tokenizer.decode_tokens(answers[0]))
+    print(tokenizer.decode(answers[0]))
     made = sum(map(len, answers))
     print(f"\n{args.branches} answers, {made} tokens in {stats['seconds']:.2f} s, "
           f"cache at most {stats['peak_cache_bytes'] / 2**20:.0f} MiB")

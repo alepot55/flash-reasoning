@@ -157,3 +157,15 @@ def test_later_steps_start_the_right_kernels() -> None:
         torch.testing.assert_close(got, want, rtol=0, atol=0)
         wants.append(want)
     assert not torch.equal(wants[0], wants[1])
+
+
+def test_growing_branches_do_not_keep_old_memory() -> None:
+    cache = filled(PhysicalKVAllocator(1024, 16, 8, 128, dtype=HALF[-1]))
+    ids = [cache.alloc_branch(1024).branch_id]
+    ids += cache.fork(ids[0], 15)
+    plan = cache.view(ids, 32).plan
+    for _ in range(6):
+        cache.extend_branches(ids, 16)
+        check(cache, ids, 32)
+        assert len(plan.steps) <= 2
+    assert cache.view(ids, 32).plan is plan

@@ -258,6 +258,10 @@ def shared_prefix_attention(
             scale = 1.0 / math.sqrt(q.shape[2])
         if q.device.type == "cpu":
             return _follow_on_cpu(q, k_cache, v_cache, block_table, seq_lens, plan, scale)
+        # The table widens as branches grow, and each width is a new look. Each step holds
+        # memory for its partial results, so only the last two stay.
+        while len(plan.steps) > 1:
+            del plan.steps[next(iter(plan.steps))]
         step = plan.steps[look] = _Step(q, k_cache, block_table, plan, scale)
     return step(q, k_cache, v_cache, block_table, seq_lens)
 

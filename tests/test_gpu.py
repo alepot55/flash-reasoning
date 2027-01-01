@@ -64,6 +64,12 @@ def test_a_tree(dtype, q_heads, kv_heads, dim) -> None:
     check(cache, a_tree(cache), q_heads)
 
 
+@pytest.mark.parametrize("dtype", [HALF[-1], torch.float32], ids=str)
+def test_large_heads(dtype) -> None:
+    cache = filled(PhysicalKVAllocator(1024, 16, 2, 256, dtype=dtype))
+    check(cache, a_tree(cache), 8)
+
+
 @pytest.mark.parametrize("tiling", [
     Tiling(query_rows=16, tile_tokens=16, leaf_tokens=16, min_piece=16, min_gain=0),
     Tiling(query_rows=128, tile_tokens=64, leaf_tokens=64, programs=4096, num_warps=8),
@@ -125,9 +131,10 @@ def test_sharing_is_the_same_as_not_sharing() -> None:
     ids = a_tree(cache)
     q = torch.randn(len(ids), 32, 128, device="cuda")
     table, lens = cache.get_block_table(ids), cache.get_seq_lens(ids)
+    tiling = Tiling.for_cache(128, torch.float32)
     outs = [
         shared_prefix_attention(q, *cache.layer(0), table, lens,
-                                plan_tree(table, lens, 16, 32, 8, share=share).to("cuda"))
+                                plan_tree(table, lens, 16, 32, 8, tiling, share).to("cuda"))
         for share in (True, False)
     ]
     torch.testing.assert_close(*outs, rtol=1e-3, atol=1e-4)
@@ -143,8 +150,8 @@ def test_later_steps_start_the_right_kernels() -> None:
     for cache in (caches[0], caches[1], caches[0]):
         q = torch.randn(len(ids), 32, 128, dtype=cache.dtype, device="cuda")
         got = shared_prefix_attention(q, *cache.layer(0), view.block_table, view.seq_lens, view.plan)
-        assert len(view.plan.launches) == 1
-        # A plan without launches gives the answer of a first step.
+        assert len(view.plan.steps) == 1
+        # A new plan gives the answer of a first step.
         fresh = view.plan.to("cuda")
         want = shared_prefix_attention(q, *cache.layer(0), view.block_table, view.seq_lens, fresh)
         torch.testing.assert_close(got, want, rtol=0, atol=0)

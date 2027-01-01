@@ -21,16 +21,18 @@ from compare import TREES, answer, make_case, measure, ours
 
 from flash_reasoning import Tiling
 
+CORES = torch.cuda.get_device_properties(0).multi_processor_count
+
 VALUES = {
-    "query_rows": [64, 128, 256],
+    "query_rows": [64, 128],
     "tile_tokens": [16, 32, 64],
     "num_warps": [4, 8],
     "num_stages": [2, 3, 4],
-    "leaf_tokens": [16, 32, 64],
+    "leaf_tokens": [16, 32],
     "leaf_warps": [1, 2, 4],
     "leaf_stages": [1, 2, 3, 4],
-    "programs": [192, 256, 384, 512, 768],
-    "min_piece": [128, 256, 384, 512],
+    "programs": [n * CORES for n in (1, 2, 3, 4)],
+    "min_piece": [64, 128, 256],
     "min_gain": [0.5, 2.0, 8.0],
 }
 
@@ -73,7 +75,7 @@ def main() -> None:
                     json.dump({"gpu": torch.cuda.get_device_name(), "heads": args.heads, "tried": log}, file, indent=1)
         return tried[tiling]
 
-    best = Tiling()
+    best = Tiling.for_cache(args.dim, torch.bfloat16, "cuda")
     print(f"start {score(best):.4f} ms", flush=True)
     for _ in range(args.passes):
         before = best

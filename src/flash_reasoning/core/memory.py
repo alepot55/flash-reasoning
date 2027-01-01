@@ -163,6 +163,9 @@ class PhysicalKVAllocator:
             device=self.device,
         )
 
+        # Views, made once: a step asks for them at every layer.
+        self._layers = [(layer[:, 0], layer[:, 1]) for layer in self._kv_cache]
+
         # Free list: Stack of available block indices.
         # Initialized with all blocks available (LIFO for cache locality).
         self._free_list: list[int] = list(range(num_blocks - 1, -1, -1))
@@ -194,7 +197,7 @@ class PhysicalKVAllocator:
 
     def layer(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Keys and values of one layer, each [num_blocks, block_size, num_kv_heads, head_dim]."""
-        return self._kv_cache[index, :, 0], self._kv_cache[index, :, 1]
+        return self._layers[index]
 
     @property
     def keys(self) -> torch.Tensor:
@@ -511,6 +514,7 @@ class PhysicalKVAllocator:
         ids = tuple(branch_ids)
         for branch_id in ids:
             self._length(branch_id)
+        tiling = tiling or Tiling.for_cache(self.head_dim, self.dtype, self.device)
         key = (ids, num_q_heads, tiling)
         cached = self._views.get(key)
         if (

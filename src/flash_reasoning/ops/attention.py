@@ -53,7 +53,8 @@ def tree_attention(
         seq_lens = view.seq_lens
     else:
         plan = plan_tree(
-            block_table, seq_lens, allocator.block_size, q.shape[1], allocator.num_kv_heads, tiling
+            block_table, seq_lens, allocator.block_size, q.shape[1], allocator.num_kv_heads,
+            view.plan.tiling,
         ).to(q.device)
         seq_lens = seq_lens.to(q.device, torch.int32)
     keys, values = allocator.layer(layer)

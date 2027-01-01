@@ -119,6 +119,7 @@ def answer(case: Case, layer: int) -> torch.Tensor:
 
 
 def ours(case: Case, tiling: Tiling | None = None, share: bool = True):
+    tiling = tiling or Tiling.for_cache(case.queries[0].shape[-1], case.queries[0].dtype, "cuda")
     start = time.perf_counter()
     plan = plan_tree(case.table.cpu(), case.lens.cpu(), BLOCK, case.q_heads, case.kv_heads,
                      tiling, share).to("cuda")
@@ -327,15 +328,23 @@ def main() -> None:
         q_heads, kv_heads = map(int, heads.split("/"))
         for name in names:
             torch.manual_seed(0)
+            empty = torch.cuda.memory_allocated()
             case = make_case(*TREES[name], q_heads, kv_heads, args.dim, args.layers,
                              getattr(torch, args.dtype))
+            # Memory in MiB for one layer: the shared cache, and a copy for each branch.
+            shared = torch.cuda.memory_allocated() - empty
             want = answer(case, 0)
             row = {"heads": heads, "tree": name, "branches": case.batch, "ms": {}, "plan_ms": {},
-                   "max_error": {}, "failed": {}}
+                   "max_error": {}, "failed": {},
+                   "mib": {"ours": shared / args.layers / 2**20}}
             for rival in args.rivals.split(","):
                 step = None
+                before = torch.cuda.memory_allocated()
                 try:
                     step, plan_ms = globals()[rival](case)
+                    if rival == "copies":
+                        copied = torch.cuda.memory_allocated() - before
+                        row["mib"][rival] = copied / args.layers / 2**20
                     error = (step(0).float() - want).abs().max().item()
                     row["max_error"][rival] = error
                     if not error <= args.limit:
@@ -348,7 +357,7 @@ def main() -> None:
                 gc.collect()
                 torch.cuda.empty_cache()
             report["rows"].append(row)
-            print(heads, name, {k: round(v, 4) for k, v in row["ms"].items()}, row["failed"] or "", flush=True)
+            print(heads, name, {k: round(v, 4) for k, v in row["ms"].items()}, {k: round(v, 1) for k, v in row["mib"].items()}, row["failed"] or "", flush=True)
             if args.out:
                 with open(args.out, "w") as file:
                     json.dump(report, file, indent=1)

@@ -242,6 +242,27 @@ def shared_prefix_attention(
     Returns:
         [batch, num_q_heads, head_dim].
     """
+    # What was checked and chosen for one step holds for the next ones that look the same.
+    look = (
+        q.shape, q.stride(), q.dtype, q.device, scale,
+        k_cache.shape, k_cache.stride(), k_cache.dtype,
+        v_cache.shape, v_cache.stride(), v_cache.dtype,
+        block_table.shape, block_table.stride(), seq_lens.shape,
+    )  # fmt: skip
+    step = plan.steps.get(look)
+    if step is None:
+        _check(q, k_cache, v_cache, block_table, seq_lens, plan)
+        if q.shape[0] == 0:
+            return torch.empty_like(q)
+        if scale is None:
+            scale = 1.0 / math.sqrt(q.shape[2])
+        if q.device.type == "cpu":
+            return _follow_on_cpu(q, k_cache, v_cache, block_table, seq_lens, plan, scale)
+        step = plan.steps[look] = _Step(q, k_cache, block_table, plan, scale)
+    return step(q, k_cache, v_cache, block_table, seq_lens)
+
+
+def _check(q, k_cache, v_cache, block_table, seq_lens, plan) -> None:
     batch, num_q_heads, head_dim = q.shape
     _, block_size, num_kv_heads, cache_dim = k_cache.shape
     if cache_dim != head_dim:
@@ -254,55 +275,65 @@ def shared_prefix_attention(
         raise ValueError("The plan was made for other heads or another block size")
     if not batch == plan.order.shape[0] == block_table.shape[0] == seq_lens.shape[0]:
         raise ValueError("The queries, the table, the lengths and the plan differ in branches")
-    if scale is None:
-        scale = 1.0 / math.sqrt(head_dim)
-    if batch == 0:
-        return torch.empty_like(q)
-    if q.device.type == "cpu":
-        return _follow_on_cpu(q, k_cache, v_cache, block_table, seq_lens, plan, scale)
-
-    q = q.contiguous()
-    if k_cache.stride(3) != 1:
+    if q.device.type != "cpu" and k_cache.stride(3) != 1:
         raise ValueError("The last dimension of the cache must be contiguous")
-    out = torch.empty_like(q)
-    # Partial results in 16 bits for a cache in 16 bits: they are read as often as they are
-    # written, and the answer is rounded to 16 bits anyway. Slots are outermost, so the
-    # results of one run are next to each other.
-    slots = max(plan.max_states, 1)
-    state = torch.empty((slots, *q.shape), dtype=q.dtype, device=q.device)
-    log_weight = torch.empty((slots, batch, num_q_heads), dtype=torch.float32, device=q.device)
 
-    # Triton looks at every argument of every call to choose what to compile, and that takes
-    # longer than a small kernel. For one plan only the pointers change between calls, so the
-    # choice is made once. It also depends on pointers being multiples of 16.
-    pointers = (q, k_cache, v_cache, block_table, seq_lens)
-    aligned = all(tensor.data_ptr() % 16 == 0 for tensor in pointers)
-    key = (q.dtype, q.device, k_cache.stride(), block_table.stride(0), scale)
-    ready = plan.launches.get(key) if aligned else None
-    if ready is not None:
-        for launch in ready:
-            launch(q, k_cache, v_cache, state, log_weight, out, block_table, seq_lens)
+
+class _Step:
+    """The kernels of one step on the GPU, ready to start again for other tensors.
+
+    Triton looks at every argument of every call to choose what to compile, and that takes
+    longer than a small kernel. Between the steps of a plan only the pointers change, so the
+    choice is made once. It also depends on the pointers being multiples of 16: where one is
+    not, Triton is asked every time.
+    """
+
+    def __init__(self, q, k_cache, block_table, plan, scale) -> None:
+        self.kernels = _kernels(q, k_cache, block_table, plan, scale)
+        self.ready: list[Callable] | None = None
+        self.contiguous = q.is_contiguous()
+        self.slots = max(plan.max_states, 1)
+        self.partial: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def __call__(self, q, k_cache, v_cache, block_table, seq_lens) -> torch.Tensor:
+        if not self.contiguous:
+            q = q.contiguous()
+        out = torch.empty_like(q)
+        # Work on one stream runs in order, so its steps can use the same memory.
+        stream = torch.cuda.current_stream(q.device).cuda_stream
+        if stream not in self.partial:
+            # In 16 bits for a cache in 16 bits: partial results are read as often as they are
+            # written, and the answer is rounded to 16 bits anyway. Slots are outermost, so
+            # the results of one run are next to each other.
+            self.partial[stream] = (
+                torch.empty((self.slots, *q.shape), dtype=q.dtype, device=q.device),
+                torch.empty((self.slots, *q.shape[:2]), dtype=torch.float32, device=q.device),
+            )
+        tensors = (q, k_cache, v_cache, *self.partial[stream], out, block_table, seq_lens)
+        for tensor in tensors:
+            if tensor.data_ptr() % 16:
+                for kernel in self.kernels:
+                    kernel(*tensors)
+                return out
+        if self.ready is None:
+            self.ready = [kernel(*tensors) for kernel in self.kernels]
+        else:
+            for start in self.ready:
+                start(*tensors)
         return out
 
-    ready = _prepare(q, k_cache, block_table, state, log_weight, plan, scale)
-    launches = [launch(q, k_cache, v_cache, state, log_weight, out, block_table, seq_lens)
-                for launch in ready]  # fmt: skip
-    if aligned:
-        plan.launches[key] = launches
-    return out
 
-
-def _prepare(q, k_cache, block_table, state, log_weight, plan, scale) -> list[Callable]:
-    """The launches of one step. Each runs its kernel and returns a faster way to do it again."""
+def _kernels(q, k_cache, block_table, plan, scale) -> list[Callable]:
+    """The launches of one step. Each starts its kernel and returns a faster way to do it again."""
     batch, num_q_heads, head_dim = q.shape
     _, block_size, num_kv_heads, _ = k_cache.shape
     tiling = plan.tiling
     group = num_q_heads // num_kv_heads
     strides = (
-        q.stride(0), q.stride(1),
+        num_q_heads * head_dim, head_dim,
         k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
-        state.stride(1), state.stride(0),
-        log_weight.stride(1), log_weight.stride(0),
+        num_q_heads * head_dim, batch * num_q_heads * head_dim,
+        num_q_heads, batch * num_q_heads,
     )  # fmt: skip
 
     def shared(first: int, jobs: int, branches: int) -> Callable:

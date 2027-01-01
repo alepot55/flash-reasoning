@@ -11,7 +11,8 @@ Flash-Reasoning implements:
 """
 
 from flash_reasoning.core.memory import PhysicalKVAllocator
+from flash_reasoning.core.plan import Tiling, TreePlan, plan_tree
 from flash_reasoning.ops.attention import tree_attention
 
-__version__ = "0.1.0"
-__all__ = ["PhysicalKVAllocator", "tree_attention", "__version__"]
+__version__ = "0.2.0"
+__all__ = ["PhysicalKVAllocator", "Tiling", "TreePlan", "plan_tree", "tree_attention", "__version__"]

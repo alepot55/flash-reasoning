@@ -12,7 +12,8 @@ from typing import Optional
 import torch
 
 from flash_reasoning.core.memory import PhysicalKVAllocator
-from flash_reasoning.kernels.tree_attention import tree_decode_attention
+from flash_reasoning.core.plan import Tiling, plan_tree
+from flash_reasoning.kernels.shared_prefix import shared_prefix_attention
 
 
 def tree_attention(
@@ -21,65 +22,43 @@ def tree_attention(
     branch_ids: list[int],
     seq_lens: Optional[torch.Tensor] = None,
     scale: Optional[float] = None,
+    layer: int = 0,
+    tiling: Optional[Tiling] = None,
 ) -> torch.Tensor:
-    """Compute tree-aware decode attention using the physical allocator.
+    """Attention for one new token in each branch.
 
-    This is the primary user-facing API for tree attention. It extracts the
-    KV cache and block table from the allocator and dispatches to the Triton
-    kernel.
+    What several branches have in common is found from their blocks and read once
+    for all of them. The plan for that is kept until the branches change.
 
     Args:
-        q: Query tensor of shape [batch, num_q_heads, head_dim].
-           batch must equal len(branch_ids).
-        allocator: The PhysicalKVAllocator managing the KV cache.
-        branch_ids: List of branch IDs to compute attention for.
-                    Each branch represents a path in the reasoning tree.
-        seq_lens: Optional sequence lengths. If None, uses the length of each branch.
-        scale: Attention scale. If None, uses 1/sqrt(head_dim).
+        q: Queries of shape [batch, num_q_heads, head_dim], one row for each branch.
+        allocator: The cache with the keys and values.
+        branch_ids: The branches, in the order of `q`.
+        seq_lens: Tokens to look at in each branch. All of them if left out.
+        scale: 1 / sqrt(head_dim) if left out.
+        layer: The layer of the cache to read.
+        tiling: How to cut the work. It changes the speed and not the answer.
 
     Returns:
-        Output tensor of shape [batch, num_q_heads, head_dim].
+        A tensor of the shape of `q`.
 
     Raises:
-        AssertionError: If tensor shapes are incompatible.
-        ValueError: If any branch_id is invalid.
-
-    Example:
-        >>> allocator = PhysicalKVAllocator(1024, 16, 8, 128)
-        >>> root = allocator.alloc_branch(64)
-        >>> branch1 = allocator.alloc_branch(80, root.branch_id, 64)
-        >>> branch2 = allocator.alloc_branch(80, root.branch_id, 64)
-        >>> q = torch.randn(2, 32, 128, device="cuda", dtype=torch.float16)
-        >>> out = tree_attention(q, allocator, [branch1.branch_id, branch2.branch_id])
+        ValueError: If a branch does not exist, or the shapes do not fit.
     """
-    batch = len(branch_ids)
-    assert q.shape[0] == batch, (
-        f"Query batch size ({q.shape[0]}) != len(branch_ids) ({batch})"
-    )
-
-    for branch_id in branch_ids:
-        if branch_id not in allocator._branch_blocks:
-            raise ValueError(f"Invalid branch_id: {branch_id}")
-
-    # Get block table
-    block_table = allocator.get_block_table(branch_ids)
-
-    # Get sequence lengths if not provided
+    if q.shape[0] != len(branch_ids):
+        raise ValueError(f"{q.shape[0]} queries for {len(branch_ids)} branches")
+    view = allocator.view(branch_ids, q.shape[1], tiling)
+    block_table, plan = view.block_table, view.plan
     if seq_lens is None:
-        seq_lens = allocator.get_seq_lens(branch_ids)
-
-    # Extract K and V caches (reshape from [blocks, 2, ...] to separate tensors)
-    k_cache = allocator.keys  # [num_blocks, block_size, num_kv_heads, head_dim]
-    v_cache = allocator.values
-
-    return tree_decode_attention(
-        q=q,
-        k_cache=k_cache,
-        v_cache=v_cache,
-        block_table=block_table,
-        seq_lens=seq_lens,
-        scale=scale,
-    )
+        seq_lens = view.seq_lens
+    else:
+        plan = plan_tree(
+            block_table, seq_lens, allocator.block_size, q.shape[1], allocator.num_kv_heads,
+            view.plan.tiling,
+        ).to(q.device)
+        seq_lens = seq_lens.to(q.device, torch.int32)
+    keys, values = allocator.layer(layer)
+    return shared_prefix_attention(q, keys, values, block_table, seq_lens, plan, scale)
 
 
 def reference_attention(

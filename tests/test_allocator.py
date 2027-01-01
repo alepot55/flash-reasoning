@@ -96,7 +96,7 @@ def test_no_block_is_lost_when_there_is_no_room(cache):
         assert cache.num_free_blocks == 8
     cache.release_branch(prompt)
     assert cache.num_free_blocks == 16
-    assert int(cache._ref_counts.sum()) == 0
+    assert sum(cache._ref_counts) == 0
 
 
 def test_write_in_any_order_and_nothing_on_a_bad_position(cache):

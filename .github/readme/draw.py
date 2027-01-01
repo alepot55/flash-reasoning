@@ -5,10 +5,10 @@ Run:    uv run --with brotli python .github/readme/draw.py Archivo-Variable.woff
 Needs:  uv sync --all-extras, and the font (SIL Open Font License, https://github.com/Omnibus-Type/Archivo)
 
 The memory is what the allocator reports for each case, and the times are the ones recorded in
-scripts/generate_charts.py. A README cannot load a font, so the text is set as outlines.
+benchmarks/results/h100.json. A README cannot load a font, so the text is set as outlines.
 """
 
-import runpy
+import json
 import sys
 from pathlib import Path
 
@@ -19,7 +19,7 @@ from fontTools.varLib.instancer import instantiateVariableFont
 from flash_reasoning import PhysicalKVAllocator
 
 HERE = Path(__file__).resolve().parent
-RUN = runpy.run_path(str(HERE.parents[1] / "scripts/generate_charts.py"))
+RUN = json.loads((HERE.parents[1] / "benchmarks/results/h100.json").read_text())
 PROMPT, OWN, BRANCHES, BLOCK = 2048, 64, 256, 16
 THEMES = {
     "light": dict(ink="#000000", mute="#59636e", out="#00854a", on="#ffffff"),
@@ -85,24 +85,33 @@ def memory(c, narrow):
     return w, y - 8, body
 
 
+TREES = {
+    "1 x 2048 + 256 x 64": "256 branches: 2,048 shared tokens, 64 of their own",
+    "1 x 8192 + 64 x 256": "64 branches: 8,192 shared tokens, 256 of their own",
+}
+NAMES = {
+    "ours": "flash-reasoning", "fasttree": "FastTree",
+    "cascade": "FlashInfer, cascade", "flashinfer_tc": "FlashInfer, paged",
+}  # fmt: skip
+
+
 def time(c, narrow):
-    """milliseconds of one attention step, a copy for each branch above and one shared copy below"""
-    size, w, left, room, high = (17, 400, 42, 224, 20) if narrow else (17, 846, 50, 640, 22)
-    body = SANS("Branches, and milliseconds for one attention step", 0, size - 3, size, c["mute"])
-    y, most = size + 14, max(RUN["LINEAR_LATENCY_MS"])
-    for n, copies, shared in zip(RUN["BATCH_SIZES"], RUN["LINEAR_LATENCY_MS"], RUN["TREE_LATENCY_MS"]):
-        body += BOLD(str(n), 0, y + high + 7, size + 1, c["ink"])
-        body += BOLD(f"{copies / shared:.2f}x", w, y + high + 7, size + 1, c["ink"], 1)
-        for ms, fill in ((copies, "ink"), (shared, "out")):
-            body += box(left, y, room * ms / most, high, c[fill])
-            body += SANS(f"{ms:.3f}", left + room * ms / most + 7, y + high / 2 + 6, size, c["ink"])
-            y += high + 2
-        y += 14
-    x = 0
-    for name, fill in (("a copy for each branch", "ink"), ("one shared copy", "out")):
-        body += box(x, y + 4, 14, 14, c[fill]) + SANS(name, x + 21, y + 17, size, c["ink"])
-        x += SANS.width + 46
-    return w, y + 22, body
+    """microseconds of one attention step, for two trees"""
+    size, w, left, room, high = (17, 400, 158, 186, 20) if narrow else (17, 846, 176, 610, 22)
+    rows = {row["tree"]: row["ms"] for row in RUN["rows"]}
+    most = max(rows[tree][name] for tree in TREES for name in NAMES)
+    body, y = "", 0
+    for tree, title in TREES.items():
+        body += BOLD(title, 0, y + size - 3, 15 if narrow else size, c["ink"])
+        y += size + 10
+        for name, label in NAMES.items():
+            ms, ours = rows[tree][name], name == "ours"
+            body += (BOLD if ours else SANS)(label, 0, y + high / 2 + 6, size, c["ink"])
+            body += box(left, y, room * ms / most, high, c["out" if ours else "ink"])
+            body += SANS(f"{ms * 1000:.0f}", left + room * ms / most + 7, y + high / 2 + 6, size, c["ink"])
+            y += high + 5
+        y += 16
+    return w, y - 18, body
 
 
 if __name__ == "__main__":

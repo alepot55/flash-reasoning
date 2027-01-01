@@ -241,7 +241,7 @@ The step goes over eight layers, each with its own cache, and the time is the me
 uv run pytest tests/ -v
 ```
 
-101 tests need no GPU. They check the plan, the cache and the loop against PyTorch, and compile the kernels for three generations of GPU. 42 more compare them with PyTorch on an NVIDIA GPU. The 38 in `test_gpu.py`, for the kernels of this version, passed on an A10 and on an H100.
+101 tests need no GPU. They check the plan, the cache and the loop against PyTorch, and compile the kernels for three generations of GPU. 42 more compare them with PyTorch on an NVIDIA GPU. The 38 in `test_gpu.py`, for the kernels of this version, passed on an A10. On an H100 the first 37 passed, before the last was written.
 
 [draw.py](.github/readme/draw.py) draws both figures. See [CONTRIBUTING.md](CONTRIBUTING.md) for changes to the code.
 

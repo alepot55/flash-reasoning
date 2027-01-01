@@ -9,6 +9,9 @@ that run alone (`state`) and the log of the sum of its weights (`log_weight`).
 `leaf_kernel` finishes each branch. A partial result is worth one token whose value
 is `state` and whose score is `log_weight`, so it takes those first, then the blocks
 that only this branch reads.
+
+Products of float32 tensors do not use TF32, which would keep 10 bits of 23. It
+makes no difference to caches in 16 bits.
 """
 
 from __future__ import annotations
@@ -95,7 +98,7 @@ def shared_run_kernel(
         )
 
         k = tl.load(K + offs_k[None, :] + offs_d[:, None], mask=valid[None, :], other=0.0)
-        score = tl.dot(q, k, out_dtype=tl.float32) * scale
+        score = tl.dot(q, k, out_dtype=tl.float32, allow_tf32=False) * scale
         score = tl.where(valid[None, :], score, float("-inf"))
 
         new_top = tl.maximum(top, tl.max(score, axis=1))
@@ -104,7 +107,7 @@ def shared_run_kernel(
         total = total * fade + tl.sum(weight.to(tl.float32), axis=1)
         v = tl.load(V + offs_k[:, None] + offs_d[None, :], mask=valid[:, None], other=0.0)
         acc = acc * fade[:, None]
-        acc += tl.dot(weight, v, out_dtype=tl.float32)
+        acc += tl.dot(weight, v, out_dtype=tl.float32, allow_tf32=False)
         top = new_top
 
     offs_s = branch * stride_sb + heads * HEAD_DIM
@@ -192,7 +195,7 @@ def leaf_kernel(
         valid = start * BLOCK_SIZE + tl.arange(0, TOKENS) < seq_len
 
         k = tl.load(K + offs_k[None, :] + offs_d[:, None], mask=valid[None, :], other=0.0)
-        score = tl.dot(q, k, out_dtype=tl.float32) * scale
+        score = tl.dot(q, k, out_dtype=tl.float32, allow_tf32=False) * scale
         score = tl.where(valid[None, :], score, float("-inf"))
 
         new_top = tl.maximum(top, tl.max(score, axis=1))
@@ -201,7 +204,7 @@ def leaf_kernel(
         total = total * fade + tl.sum(weight.to(tl.float32), axis=1)
         v = tl.load(V + offs_k[:, None] + offs_d[None, :], mask=valid[:, None], other=0.0)
         acc = acc * fade[:, None]
-        acc += tl.dot(weight, v, out_dtype=tl.float32)
+        acc += tl.dot(weight, v, out_dtype=tl.float32, allow_tf32=False)
         top = new_top
 
     # A branch without tokens gives zeros.

@@ -48,7 +48,7 @@ def test_flat_kernels(name: str, q_heads_per_kv: int) -> None:
 def test_shared_run(arch: int, group: int) -> None:
     dtype = "bf16" if arch >= 80 else "fp16"
     types = dict.fromkeys(["Q", "K", "V"], f"*{dtype}")
-    types |= {"State": "*fp32", "LogWeight": "*fp32", "scale": "fp32", "first_job": "i32"}
+    types |= {"State": f"*{dtype}", "LogWeight": "*fp32", "scale": "fp32", "first_job": "i32"}
     types |= dict.fromkeys(["block_table", "jobs", "order"], "*i32")
     constants = {
         "BLOCK_SIZE": 16, "BLOCKS": 2, "HEAD_DIM": 128, "GROUP": group, "BRANCHES": 64 // group,
@@ -67,7 +67,7 @@ def test_shared_run(arch: int, group: int) -> None:
 def test_leaf(arch: int, group: int) -> None:
     dtype = "bf16" if arch >= 80 else "fp16"
     types = dict.fromkeys(["Q", "K", "V", "Out"], f"*{dtype}")
-    types |= {"State": "*fp32", "LogWeight": "*fp32", "scale": "fp32"}
+    types |= {"State": f"*{dtype}", "LogWeight": "*fp32", "scale": "fp32"}
     types |= dict.fromkeys(["block_table", "seq_lens", "leaf_start", "num_states"], "*i32")
     constants = {
         "BLOCK_SIZE": 16, "BLOCKS": 2, "HEAD_DIM": 128, "GROUP": group, "HAS_STATES": True,

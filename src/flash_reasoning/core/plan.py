@@ -19,7 +19,8 @@ when they fork, end, or change order.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from collections import Counter
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 import torch
@@ -44,7 +45,7 @@ class Tiling:
         leaf_warps, leaf_stages: Triton options for leaves.
     """
 
-    query_rows: int = 64
+    query_rows: int = 128
     tile_tokens: int = 32
     leaf_tokens: int = 32
     programs: int = 512
@@ -52,7 +53,7 @@ class Tiling:
     min_gain: float = 2.0
     num_warps: int = 4
     num_stages: int = 3
-    leaf_warps: int = 4
+    leaf_warps: int = 2
     leaf_stages: int = 3
 
 
@@ -63,8 +64,8 @@ class TreePlan:
     Attributes:
         jobs: [num_jobs, 6]. Each row is the row of the block table to follow, the
             first block, the number of blocks, the first member, the number of
-            members, and the slot for the partial results. Wide jobs come first.
-        num_wide: How many jobs have more members than a narrow tile holds.
+            members, and the slot for the partial results. Jobs for larger tiles come first.
+        tiles: For each size of tile in use, the branches it holds and its number of jobs.
         order: [batch]. The branches, sorted so that the members of a job are
             neighbours.
         leaf_start: [batch]. First block that each branch reads by itself.
@@ -78,7 +79,7 @@ class TreePlan:
     """
 
     jobs: torch.Tensor
-    num_wide: int
+    tiles: tuple[tuple[int, int], ...]
     order: torch.Tensor
     leaf_start: torch.Tensor
     num_states: torch.Tensor
@@ -88,10 +89,13 @@ class TreePlan:
     tiling: Tiling
     blocks_read: int
     blocks_flat: int
+    # What `shared_prefix_attention` keeps between calls: kernels that are ready to start.
+    launches: dict = field(default_factory=dict, repr=False, compare=False)
 
     def to(self, device: torch.device | str) -> TreePlan:
         return replace(
             self,
+            launches={},
             **{
                 name: getattr(self, name).to(device)
                 for name in ("jobs", "order", "leaf_start", "num_states")
@@ -99,10 +103,16 @@ class TreePlan:
         )
 
 
-def query_tiles(group: int, tiling: Tiling) -> tuple[int, int]:
-    """Branches in a wide and in a narrow tile, for `group` query heads per key head."""
-    wide = max(1, tiling.query_rows // group)
-    return wide, max(1, min(wide, 16 // group))
+def query_tiles(group: int, tiling: Tiling) -> list[int]:
+    """Branches in each size of tile, largest first, for `group` query heads per key head.
+
+    A tile costs the same when it is half empty, and each size costs a launch.
+    """
+    sizes = [max(1, tiling.query_rows // group)]
+    for rows in (64, 16):
+        if 1 <= rows // group < sizes[-1]:
+            sizes.append(rows // group)
+    return sizes
 
 
 def plan_tree(
@@ -135,7 +145,8 @@ def plan_tree(
     lens = _host(seq_lens)
     batch, width = table.shape
     group = num_q_heads // num_kv_heads
-    wide, narrow = query_tiles(group, tiling)
+    sizes = query_tiles(group, tiling)
+    wide = sizes[0]
 
     ends = -(-lens // block_size)
     if batch and ends.max(initial=0) > width:
@@ -229,10 +240,13 @@ def plan_tree(
         leaf_start[branch], num_states[branch] = begin, slot
         leaf_blocks += int(ends[branch]) - begin
 
-    jobs.sort(key=lambda job: (job[MEMBERS] <= narrow, -job[COUNT]))
+    def tile(job: tuple[int, ...]) -> int:
+        return min(size for size in sizes if size >= job[MEMBERS])
+
+    jobs.sort(key=lambda job: (-tile(job), -job[COUNT]))
     return TreePlan(
         jobs=torch.tensor(jobs, dtype=torch.int32).reshape(-1, 6),
-        num_wide=sum(job[MEMBERS] > narrow for job in jobs),
+        tiles=tuple(Counter(map(tile, jobs)).items()),
         order=torch.from_numpy(order.astype(np.int32)),
         leaf_start=torch.from_numpy(leaf_start),
         num_states=torch.from_numpy(num_states),

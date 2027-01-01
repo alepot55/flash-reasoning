@@ -90,8 +90,8 @@ def table_of(branches: int, prefix: int, own: int) -> tuple[torch.Tensor, torch.
 def test_one_prompt_is_read_once_for_each_tile() -> None:
     table, lens = table_of(256, prefix=128, own=4)
     plan = plan_tree(table, lens, 16, 32, 8)
-    # 64 rows of 4 query heads hold 16 branches: 16 tiles, not 256 readers.
-    assert plan.blocks_read == 16 * 128 + 256 * 4
+    # 128 rows of 4 query heads hold 32 branches: 8 tiles, not 256 readers.
+    assert plan.blocks_read == 8 * 128 + 256 * 4
     assert plan.blocks_flat == 256 * 132
     assert (plan.leaf_start == 128).all()
     assert plan.jobs[:, COUNT].sum() == 16 * 128
@@ -137,3 +137,15 @@ def test_no_branches_and_empty_branches() -> None:
     assert empty.jobs.shape == (0, 6)
     plan = plan_tree(torch.empty(3, 0), torch.zeros(3), 16, 32, 8)
     assert plan.blocks_read == 0
+
+
+def test_a_job_gets_the_smallest_tile_that_holds_it() -> None:
+    prompts = [table_of(n, prefix=64, own=1)[0] + 1000 * n for n in (40, 12, 3)]
+    table = torch.cat([torch.as_tensor(p) for p in prompts])
+    plan = plan_tree(table, torch.full((len(table),), 65 * 16), 16, 32, 8)
+    # 128, 64 and 16 rows of 4 query heads. 40 branches fill one tile of 32 and part of one of 16.
+    members = plan.jobs[:, 4].tolist()
+    sizes = [size for size, jobs in plan.tiles for _ in range(jobs)]
+    assert [size for size, _ in plan.tiles] == [32, 16, 4]
+    assert all(m <= size for m, size in zip(members, sizes, strict=True))
+    assert set(zip(members, sizes)) == {(32, 32), (8, 16), (12, 16), (3, 4)}

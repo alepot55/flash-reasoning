@@ -22,16 +22,16 @@ from compare import TREES, answer, make_case, measure, ours
 from flash_reasoning import Tiling
 
 VALUES = {
-    "query_rows": [32, 64, 128],
-    "tile_tokens": [16, 32, 64, 128],
-    "num_warps": [2, 4, 8],
-    "num_stages": [1, 2, 3, 4],
-    "leaf_tokens": [16, 32, 64, 128],
-    "leaf_warps": [1, 2, 4, 8],
+    "query_rows": [64, 128, 256],
+    "tile_tokens": [16, 32, 64],
+    "num_warps": [4, 8],
+    "num_stages": [2, 3, 4],
+    "leaf_tokens": [16, 32, 64],
+    "leaf_warps": [1, 2, 4],
     "leaf_stages": [1, 2, 3, 4],
-    "programs": [128, 256, 512, 1024, 2048],
-    "min_piece": [64, 128, 256, 512, 1024],
-    "min_gain": [0.5, 1.0, 2.0, 4.0, 8.0],
+    "programs": [192, 256, 384, 512, 768],
+    "min_piece": [128, 256, 384, 512],
+    "min_gain": [0.5, 2.0, 8.0],
 }
 
 

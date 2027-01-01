@@ -17,6 +17,7 @@ makes no difference to caches in 16 bits.
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 
 import torch
 import triton
@@ -114,7 +115,7 @@ def shared_run_kernel(
     offs_w = branch * stride_wb + heads
     tl.store(
         State + slot * stride_ss + offs_s[:, None] + offs_d[None, :],
-        acc / total[:, None],
+        (acc / total[:, None]).to(State.dtype.element_ty),
         mask=present[:, None],
     )
     tl.store(LogWeight + slot * stride_ws + offs_w, top + tl.log(total), mask=present)
@@ -174,7 +175,7 @@ def leaf_kernel(
             state = tl.load(
                 State + branch * stride_sb + slot * stride_ss
                 + heads[:, None] * HEAD_DIM + offs_d[None, :]
-            )  # fmt: skip
+            ).to(tl.float32)  # fmt: skip
             new_top = tl.maximum(top, score)
             fade = tl.exp(top - new_top)
             weight = tl.exp(score - new_top)
@@ -263,51 +264,93 @@ def shared_prefix_attention(
     q = q.contiguous()
     if k_cache.stride(3) != 1:
         raise ValueError("The last dimension of the cache must be contiguous")
-    tiling = plan.tiling
-    group = num_q_heads // num_kv_heads
     out = torch.empty_like(q)
+    # Partial results in 16 bits for a cache in 16 bits: they are read as often as they are
+    # written, and the answer is rounded to 16 bits anyway. Slots are outermost, so the
+    # results of one run are next to each other.
     slots = max(plan.max_states, 1)
-    # Slots outermost: the partial results of one run are next to each other.
-    state = torch.empty(
-        (slots, batch, num_q_heads, head_dim), dtype=torch.float32, device=q.device
-    )
+    state = torch.empty((slots, *q.shape), dtype=q.dtype, device=q.device)
     log_weight = torch.empty((slots, batch, num_q_heads), dtype=torch.float32, device=q.device)
 
-    num_jobs = plan.jobs.shape[0]
-    wide, narrow = query_tiles(group, tiling)
-    for first, jobs, branches in (
-        (0, plan.num_wide, wide),
-        (plan.num_wide, num_jobs - plan.num_wide, narrow),
-    ):
-        if jobs:
-            shared_run_kernel[(jobs, num_kv_heads)](
-                q, k_cache, v_cache, state, log_weight,
-                block_table, plan.jobs, plan.order, first, scale,
-                q.stride(0), q.stride(1),
-                k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
-                state.stride(1), state.stride(0),
-                log_weight.stride(1), log_weight.stride(0),
-                block_table.stride(0),
-                BLOCK_SIZE=block_size,
-                BLOCKS=max(1, tiling.tile_tokens // block_size),
-                HEAD_DIM=head_dim, GROUP=group, BRANCHES=branches,
-                num_warps=tiling.num_warps, num_stages=tiling.num_stages,
-            )  # fmt: skip
-    leaf_kernel[(batch, num_kv_heads)](
-        q, k_cache, v_cache, state, log_weight, out,
-        block_table, seq_lens, plan.leaf_start, plan.num_states, scale,
+    # Triton looks at every argument of every call to choose what to compile, and that takes
+    # longer than a small kernel. For one plan only the pointers change between calls, so the
+    # choice is made once. It also depends on pointers being multiples of 16.
+    pointers = (q, k_cache, v_cache, block_table, seq_lens)
+    aligned = all(tensor.data_ptr() % 16 == 0 for tensor in pointers)
+    key = (q.dtype, q.device, k_cache.stride(), block_table.stride(0), scale)
+    ready = plan.launches.get(key) if aligned else None
+    if ready is not None:
+        for launch in ready:
+            launch(q, k_cache, v_cache, state, log_weight, out, block_table, seq_lens)
+        return out
+
+    ready = _prepare(q, k_cache, block_table, state, log_weight, plan, scale)
+    launches = [launch(q, k_cache, v_cache, state, log_weight, out, block_table, seq_lens)
+                for launch in ready]  # fmt: skip
+    if aligned:
+        plan.launches[key] = launches
+    return out
+
+
+def _prepare(q, k_cache, block_table, state, log_weight, plan, scale) -> list[Callable]:
+    """The launches of one step. Each runs its kernel and returns a faster way to do it again."""
+    batch, num_q_heads, head_dim = q.shape
+    _, block_size, num_kv_heads, _ = k_cache.shape
+    tiling = plan.tiling
+    group = num_q_heads // num_kv_heads
+    strides = (
         q.stride(0), q.stride(1),
         k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
         state.stride(1), state.stride(0),
         log_weight.stride(1), log_weight.stride(0),
-        out.stride(0), out.stride(1),
-        block_table.stride(0),
-        BLOCK_SIZE=block_size,
-        BLOCKS=max(1, tiling.leaf_tokens // block_size),
-        HEAD_DIM=head_dim, GROUP=group, HAS_STATES=plan.max_states > 0,
-        num_warps=tiling.leaf_warps, num_stages=tiling.leaf_stages,
     )  # fmt: skip
-    return out
+
+    def shared(first: int, jobs: int, branches: int) -> Callable:
+        grid = (jobs, num_kv_heads, 1)
+        rest = (plan.jobs, plan.order, first, scale, *strides, block_table.stride(0),
+                block_size, max(1, tiling.tile_tokens // block_size), head_dim, group,
+                branches)  # fmt: skip
+
+        def launch(q, k, v, state, log_weight, out, table, lens):
+            kernel = shared_run_kernel[grid](
+                q, k, v, state, log_weight, table, *rest,
+                num_warps=tiling.num_warps, num_stages=tiling.num_stages,
+            )  # fmt: skip
+            run = kernel[grid]
+
+            def again(q, k, v, state, log_weight, out, table, lens):
+                run(q, k, v, state, log_weight, table, *rest)
+
+            return again
+
+        return launch
+
+    def leaves() -> Callable:
+        grid = (batch, num_kv_heads, 1)
+        rest = (plan.leaf_start, plan.num_states, scale, *strides,
+                num_q_heads * head_dim, head_dim, block_table.stride(0),
+                block_size, max(1, tiling.leaf_tokens // block_size), head_dim, group,
+                plan.max_states > 0)  # fmt: skip
+
+        def launch(q, k, v, state, log_weight, out, table, lens):
+            kernel = leaf_kernel[grid](
+                q, k, v, state, log_weight, out, table, lens, *rest,
+                num_warps=tiling.leaf_warps, num_stages=tiling.leaf_stages,
+            )  # fmt: skip
+            run = kernel[grid]
+
+            def again(q, k, v, state, log_weight, out, table, lens):
+                run(q, k, v, state, log_weight, out, table, lens, *rest)
+
+            return again
+
+        return launch
+
+    steps, first = [], 0
+    for branches, jobs in plan.tiles:
+        steps.append(shared(first, jobs, branches))
+        first += jobs
+    return [*steps, leaves()]
 
 
 def _follow_on_cpu(q, k_cache, v_cache, block_table, seq_lens, plan, scale):

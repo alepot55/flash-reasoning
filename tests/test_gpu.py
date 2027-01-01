@@ -131,3 +131,22 @@ def test_sharing_is_the_same_as_not_sharing() -> None:
         for share in (True, False)
     ]
     torch.testing.assert_close(*outs, rtol=1e-3, atol=1e-4)
+
+
+def test_later_steps_start_the_right_kernels() -> None:
+    """The first step prepares the launches that the next ones use, for other tensors too."""
+    caches = [filled(PhysicalKVAllocator(1024, 16, 8, 128, dtype=HALF[-1])) for _ in range(2)]
+    caches[1].kv_cache.mul_(0.5)
+    ids = a_tree(caches[0])
+    view = caches[0].view(ids, 32)
+    wants = []
+    for cache in (caches[0], caches[1], caches[0]):
+        q = torch.randn(len(ids), 32, 128, dtype=cache.dtype, device="cuda")
+        got = shared_prefix_attention(q, *cache.layer(0), view.block_table, view.seq_lens, view.plan)
+        assert len(view.plan.launches) == 1
+        # A plan without launches gives the answer of a first step.
+        fresh = view.plan.to("cuda")
+        want = shared_prefix_attention(q, *cache.layer(0), view.block_table, view.seq_lens, fresh)
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+        wants.append(want)
+    assert not torch.equal(wants[0], wants[1])

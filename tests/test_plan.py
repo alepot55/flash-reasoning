@@ -94,7 +94,7 @@ def test_one_prompt_is_read_once_for_each_tile() -> None:
     assert plan.blocks_read == 8 * 128 + 256 * 4
     assert plan.blocks_flat == 256 * 132
     assert (plan.leaf_start == 128).all()
-    assert plan.jobs[:, COUNT].sum() == 16 * 128
+    assert plan.jobs[:, COUNT].sum() == 8 * 128
 
 
 def test_nothing_shared_leaves_every_branch_alone() -> None:
